@@ -1,0 +1,20 @@
+# Jupyter / Python
+.ipynb_checkpoints/
+__pycache__/
+*.py[cod]
+
+# LaTeX build files
+*.aux
+*.log
+*.out
+*.toc
+
+# OS & Office temp files
+.DS_Store
+~$*
+.~*
+*.synctex.gz
+
+# Not part of the submission
+archive/
+Group Project Kaspar/

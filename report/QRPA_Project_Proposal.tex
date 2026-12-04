@@ -1,0 +1,476 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs,tabularx,array}
+\usepackage{graphicx}
+\usepackage[dvipsnames]{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,calc}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage[colorlinks=true,linkcolor=MidnightBlue,citecolor=MidnightBlue,urlcolor=MidnightBlue]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\ind}{\mathbf{1}}
+\renewcommand{\arraystretch}{1.15}
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\emergencystretch=2.5em
+\graphicspath{{../figures/}}
+\newcommand{\phase}[1]{\colorbox{MidnightBlue!10}{\strut\textsf{\small\color{MidnightBlue}#1}}}
+
+\title{\textbf{Ranking Hotels by Expected Gross Booking Revenue}\\[4pt]
+\large Project proposal and technical summary\\[2pt]
+\normalsize QRPA (B8816) Group Project, Expedia search ranking}
+\author{}
+\date{December 2, 2026}
+
+\begin{document}
+\maketitle
+\vspace{-3em}
+
+\begin{abstract}
+\noindent
+Expedia must decide the order in which hotels are shown for every search. Following the brief, we build a scoring model that ranks the hotels of each search by their \emph{expected gross booking revenue}, in four phases. \textbf{Phase~1} cleans 200{,}000 impressions from 8{,}069 searches (8{,}055 after removing searches with page-wide price errors) and identifies the facts that shape the model: bookings always follow a click, customers book at most one hotel per search, and slot position strongly drives clicks even when the order is random. \textbf{Phase~2} predicts $P(\text{click})$ with a choice model that compares hotels within the same page and removes the effect of position. \textbf{Phase~3} predicts $P(\text{book}\mid\text{click})$ with a logistic model on clicked hotels. \textbf{Phase~4} combines them into
+\[
+\text{Score} = P(\text{click})\times P(\text{book}\mid\text{click})\times \text{price}\times\text{nights}\times\text{rooms}\times 1.137 ,
+\]
+and ranks each search by Score. On searches that Expedia displayed in random order, this ranking is estimated to earn \textbf{37\%} more revenue per search than a random or cheapest-first order (95\% CI 22\%--55\%). On normal traffic it earns 7.5\% more than ranking by location score, and up to 5.7\% more than Expedia's current order.
+\end{abstract}
+
+\tableofcontents
+
+%=====================================================================
+\section{Business context and objective}
+%=====================================================================
+Ranking hotels purely by price ignores highly desirable hotels; ranking purely by popularity buries profitable ones. The brief asks for a data-driven score that orders the hotels of each search by expected gross booking revenue, built in four phases (Table~\ref{tab:map}). Expected revenue factors naturally into the quantities that the brief asks us to model:
+\begin{equation}\label{eq:er}
+\E[\text{revenue}_i] = \underbrace{P(\text{click}_i)}_{\text{Phase 2}} \times \underbrace{P(\text{book}_i\mid\text{click}_i)}_{\text{Phase 3}} \times \underbrace{R_i}_{\text{revenue if booked}} .
+\end{equation}
+
+\begin{table}[h]
+\centering\small
+\caption{The four phases of the brief and where they are answered.}\label{tab:map}
+\begin{tabularx}{\textwidth}{@{}l X l@{}}
+\toprule
+Phase (brief) & What we deliver & Section \\
+\midrule
+1. Clean and explore data & anomaly and missing-value handling; summary statistics that inform the strategy & \S\ref{sec:p1} \\
+2. Click model $P(\text{click})$ & data preparation, train/test design, feature engineering, simplifying assumptions, model & \S\ref{sec:p2} \\
+3. Booking model $P(\text{book}\mid\text{click})$ & logistic model on clicked hotels & \S\ref{sec:p3} \\
+4. Scoring engine & ranking formula, ranked list per customer, validation & \S\ref{sec:p4} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Pipeline.} Figure~\ref{fig:pipe} shows how the phases connect.
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}[
+  node distance=4mm and 5mm,
+  box/.style={draw=black!60, rounded corners=2pt, align=center, font=\footnotesize, inner sep=3pt, minimum height=13mm, text width=26mm, fill=white},
+  ph/.style={box, draw=MidnightBlue, line width=0.9pt, fill=MidnightBlue!5},
+  dat/.style={box, fill=black!5},
+  arr/.style={-{Stealth[length=2mm]}, line width=0.7pt}]
+\node[dat] (raw) {Raw data\\200k impressions\\8{,}069 searches};
+\node[ph, right=of raw] (p1) {\textbf{Phase 1}\\clean, flag,\\explore};
+\node[box, right=of p1] (cv) {Features +\\5-fold split\\by search};
+\node[ph, right=of cv] (p2) {\textbf{Phase 2}\\click model\\$P(\text{click})$};
+\node[ph, below=of p2] (p3) {\textbf{Phase 3}\\booking model\\$P(\text{book}\mid\text{click})$};
+\node[ph, left=of p3] (p4) {\textbf{Phase 4}\\Score $=$\\$P_c\,P_b\,R$};
+\node[box, left=of p4] (val) {Validation\\revenue uplift\\+ 95\% CI};
+\node[dat, left=of val] (out) {Ranked list\\per customer};
+\draw[arr] (raw)--(p1); \draw[arr] (p1)--(cv); \draw[arr] (cv)--(p2);
+\draw[arr] (p2)--(p3); \draw[arr] (p3)--(p4); \draw[arr] (p4)--(val); \draw[arr] (val)--(out);
+\end{tikzpicture}
+\caption{Pipeline. Both models are trained on the same folds; the score is validated on searches the models never saw.}\label{fig:pipe}
+\end{figure}
+
+%=====================================================================
+\section{Phase 1: Clean and explore data}\label{sec:p1}
+%=====================================================================
+\subsection{The data}
+The data contain 200{,}000 rows (one hotel shown in one search) and 54 columns, covering 8{,}069 searches, 58{,}226 hotels, 3{,}328 destinations and 31 Expedia sites from 1 November 2012 to 30 June 2013. A search shows 5 to 37 hotels (mean 24.8). There are no duplicate (search, hotel) pairs. The revenue column is \texttt{gross\_bookings\_usd} in the CSV (the description file calls it \texttt{gross\_booking\_usd}).
+
+\subsection{Anomalies}
+\begin{itemize}
+\item \textbf{Page-wide price errors.} Some searches are wrong for the whole page: in search 5140 every hotel costs about 1{,}000 times its usual price, which looks like a currency-conversion error. For each search we take the median of displayed price $\div$ the hotel's historical price and drop the search if it is below 0.2 or above 5; if no hotel on the page has a historical price, we drop it if its median price is outside \$10--\$5{,}000. This removes \textbf{14 searches} (0.17\%, 324 rows; 8 of them from site 5). Whole searches are removed so that every remaining page is a complete choice set.
+\item \textbf{Remaining single prices.} Median \$125 per night, 99th percentile \$623. The 52 rows still below \$10 or above \$3{,}500 are \emph{flagged and clipped}, not dropped, because they still record whether the customer clicked. We do not clip at the 99.5th percentile (\$820), which would cut genuine luxury hotels, exactly the hotels a revenue ranking should value.
+\item \textbf{What \texttt{price\_usd} means.} For booked rows, realized gross bookings divided by price $\times$ nights $\times$ rooms has a median of \textbf{1.137} (IQR 1.10--1.20). So \texttt{price\_usd} is a per-night price before taxes and fees, and the revenue of a booking is
+\begin{equation}\label{eq:R}
+R_i = 1.137\times \text{price}_i\times\text{nights}\times\text{rooms}.
+\end{equation}
+\item \textbf{Competitor fields.} Percentage price differences reach 168{,}893\%, so we do not use their size: only whether each competitor is cheaper or pricier than Expedia, or sold out, counted across the eight competitors.
+\item \textbf{Dates} are parsed with an explicit format; sorting them as text gives a wrong date range.
+\end{itemize}
+
+\subsection{Missing values}
+Missingness is often informative (a hotel without a location score tends to be obscure). Every imputed field therefore gets a 0/1 indicator, and the model decides whether ``missing'' matters.
+
+\begin{table}[h]
+\centering\small
+\caption{Missing values and their treatment.}\label{tab:missing}
+\begin{tabularx}{\textwidth}{@{}l r X@{}}
+\toprule
+Field & Missing & Treatment \\
+\midrule
+\texttt{visitor\_hist\_starrating}, \texttt{\_adr\_usd} & 94.6\% & new customer: flag \texttt{has\_history}; distance-from-history features set to 0 \\
+\texttt{srch\_query\_affinity\_score} & 93.6\% & fill with minimum; flag \\
+\texttt{comp1--8\_*} (24 columns) & 82.7\% avg & aggregate to counts: competitors pricier than Expedia, cheaper, sold out; flag if none \\
+\texttt{orig\_destination\_distance} & 32.7\% & destination median, then global median; flag \\
+\texttt{prop\_location\_score2} & 21.8\% & 25th percentile of the destination; flag \\
+\texttt{prop\_log\_historical\_price} $=0$ & 14.2\% & not sold last period; flag \\
+\texttt{prop\_review\_score} & 0.1\% null; 4.4\% zero & null = unavailable, 0 = no reviews; two flags \\
+\texttt{prop\_starrating} $=0$ & 3.3\% & unknown rating; flag \\
+\texttt{gross\_bookings\_usd} & 97.2\% & not booked; never a feature, but kept: it is the realized revenue used in Phase~4 validation \\
+\texttt{position} & 0\% & never a scoring feature (it is what we decide); used only to model exposure \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Summary statistics that inform the strategy}
+\paragraph{(a) The booking funnel (Table~\ref{tab:funnel}).} No booking happens without a click, so $P(\text{book}) = P(\text{click})\times P(\text{book}\mid\text{click})$ holds exactly, which supports the two-stage structure of the brief. Each search has at most one booking and 94\% have exactly one click: the customer \emph{chooses one hotel from the page}. Every search has at least one click, so the sample is selected on engagement; we therefore compare rankings in relative terms.
+
+\begin{table}[h]
+\centering\small
+\begin{minipage}[t]{0.40\textwidth}\centering
+\caption{The funnel.}\label{tab:funnel}
+\begin{tabular}{@{}lr@{}}
+\toprule
+CTR per impression & 4.48\% \\
+Booking rate per impression & 2.80\% \\
+$P(\text{book}\mid\text{click})$ & 62.5\% \\
+Bookings without a click & 0 \\
+Max bookings per search & 1 \\
+Searches with $\ge1$ click & 100\% \\
+Searches with exactly 1 click & 93.7\% \\
+Searches with a booking & 69.4\% \\
+\bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.57\textwidth}\centering
+\caption{Normal vs random-sort searches.}\label{tab:regime}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+& Normal sort & Random sort \\
+\midrule
+Searches & 5{,}585 & 2{,}470 \\
+CTR & 4.4\% & 4.8\% \\
+$P(\text{book}\mid\text{click})$ & 86.2\% & 11.3\% \\
+\quad clicked hotel in slots 1--3 & 89.4\% & 12.3\% \\
+\quad clicked hotel in slots 21--40 & 77.3\% & 7.3\% \\
+Searches with a booking & 94.4\% & 12.9\% \\
+Booking window (days) & 33.7 & 50.0 \\
+Returning customers & 6.3\% & 3.3\% \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{table}
+
+\paragraph{(b) Random-sort searches.} About 31\% of searches were shown in random order. Their customers convert far less often, \emph{even in the top three slots} (Table~\ref{tab:regime}). The gap therefore lies in the customers (they book further ahead and are less often returning) or in how the sample was drawn, not in position. Phase~3 controls for it.
+
+\paragraph{(c) Position effect (Figure~\ref{fig:pos}).} Top slots get far more clicks \emph{even when the order is random}, so position itself causes clicks. A click model that uses position as a feature would learn ``Expedia put it on top'', not ``customers like it''. The raw curve also mixes in page length: slot 30 exists only on long pages, where each slot gets fewer clicks. Slots 5, 11, 17 and 23 are almost never used on random pages and look like reserved placements.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{final_position.png}
+\caption{Left: click-through rate by slot. Right: on random pages, CTR at slot 1 falls with the number of hotels on the page.}\label{fig:pos}
+\end{figure}
+
+\paragraph{(d) What drives clicks and bookings (Figure~\ref{fig:drivers}).}
+\begin{enumerate}
+\item \textbf{Price acts mainly on clicks.} CTR falls from 5.6\% for the cheapest fifth of a page to 3.2\% for the priciest; conversion stays near 63\% and falls only for the priciest fifth (56\%). Pricier hotels lose attention more than buyers, the trade-off the revenue score must manage.
+\item \textbf{Location is the strongest single signal} (CTR from 2.9\% to 8.0\% across page quintiles).
+\item \textbf{Price competitiveness converts:} the more competitors are pricier than Expedia, the higher the conversion.
+\item Promotions lift clicks under both kinds of sorting, but lift bookings only under Expedia's normal sort (on random pages: 0.52\% vs 0.60\%), so their apparent booking effect is partly Expedia's placement. Returning customers convert at 83\% vs 61\%.
+\item Customers compare hotels \emph{on the same page}, so features should be relative to the page.
+\end{enumerate}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{final_drivers.png}
+\caption{Click lift (CTR $\div$ average) and conversion lift ($P(\text{book}\mid\text{click})\div$ average) by driver.}\label{fig:drivers}
+\end{figure}
+
+%=====================================================================
+\section{Phase 2: Predict customer interest (click model)}\label{sec:p2}
+%=====================================================================
+\subsection{Data preparation steps}
+\begin{enumerate}
+\item Start from the cleaned table; one row is one hotel in one search.
+\item \textbf{Train/test design: five-fold cross-fitting by search.} Every \texttt{srch\_id} is assigned to one of five folds, stratified by (random sort, search has a booking), so each fold holds about 1{,}611 searches with the same mix (30\% random sort, about 1{,}118 bookings). Each fold is scored by models trained on the other four. A search is never split between training and testing, and every search receives an out-of-sample prediction. Compared with a single 70/30 split, this lets all 2{,}470 random-sort searches be used for validation instead of about 740.
+\item Standardize features with training-fold means and standard deviations only.
+\item On the 6\% of searches with several clicks, each clicked hotel receives an equal share of the label.
+\end{enumerate}
+Nothing estimated from data (scalers, position effect, models) uses the test fold, and \texttt{position}, \texttt{click\_bool}, \texttt{booking\_bool} and \texttt{gross\_bookings\_usd} are never scoring features.
+
+\subsection{Feature engineering}
+\begin{table}[h]
+\centering\small
+\caption{The 18 hotel features used in Phases 2 and 3.}\label{tab:feat}
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+Group & Features \\
+\midrule
+Price, relative to the page & log price minus page mean; percentile price rank on the page \\
+Price, relative to history & log price minus the hotel's historical log price (a ``deal'' signal); flag if no history \\
+Quality & star rating; review score; flags for unknown stars and no reviews \\
+Location & location scores 1 and 2; percentile rank of score 2 on the page; flag if score 2 missing \\
+Brand and promotion & chain flag; promotion flag \\
+Competitiveness & number of competitors pricier than Expedia; number cheaper \\
+Fit with the customer & $|$hotel stars $-$ customer's past stars$|$; $|$log price $-$ log customer's past spend$|$ (0 for new customers) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+Search-level variables (nights, booking window, random sort) are the same for every hotel on a page, so they cannot change the order within a page. They cancel out of the click model and enter only Phase~3 and the revenue term.
+
+\subsection{Simplifying assumptions}
+\begin{enumerate}
+\item \textbf{Position-based exposure.} A hotel in slot $k$ is seen with probability $\theta_k = k^{-\beta}$, independent of the hotel; once seen, it is clicked according to its own attractiveness.
+\item \textbf{The page's clicks are shared among its hotels.} Click probabilities are compared \emph{within} the page, as in the multinomial logit choice models of Session~3: the model predicts each hotel's share of the page's clicks. 94\% of searches have exactly one click; on the 6\% with several, each clicked hotel gets an equal share of the label (two clicks: 0.5 each), so every search carries the same weight. Whether a page gets any click at all is the same for every hotel on it and does not affect the ranking.
+\item \textbf{Random-sort pages identify the position effect,} because there slot and hotel are (almost) independent. On normal pages an extra position slope absorbs Expedia's own ordering; it is discarded at prediction time.
+\item Attractiveness is linear in the standardized features, which keeps the model interpretable.
+\end{enumerate}
+
+\subsection{Model}
+For hotel $i$ in search $s$, with slot $k_i$:
+\begin{equation}\label{eq:click}
+P(\text{click}_i\mid s) = \frac{e^{\eta_i}}{\sum_{j\in s} e^{\eta_j}},\qquad
+\eta_i = w^\top x_i \;+\; b_1\log k_i \;+\; b_2\,\ind[\text{normal sort}]\,\log k_i .
+\end{equation}
+Parameters minimize the within-page cross-entropy with the shared labels $\tilde y_{si}=y_{si}/\sum_{j\in s}y_{sj}$,
+\begin{equation}
+L(w,b) = -\sum_{s}\sum_{i\in s}\tilde y_{si}\log P(\text{click}_i\mid s) + 10^{-3}\,\lVert (w,b)\rVert^2 ,
+\end{equation}
+solved with L-BFGS (features standardized on the training folds). The position terms and the feature weights $w$ are estimated \emph{jointly}, in one fit on all pages. On normal pages only the total slope $b_1+b_2$ matters (raising $b_1$ and lowering $b_2$ by the same amount leaves their fit unchanged), so $b_1=-\beta$ is in effect pinned down by random-sort pages, where slot is unrelated to the hotel; $w$ uses all 8,055 searches. \textbf{At prediction time both position terms are removed}, giving the position-free click propensity
+\begin{equation}
+\hat v_i = e^{w^\top x_i},\qquad \hat P(\text{click}_i) = \hat v_i \Big/ \textstyle\sum_{j\in s}\hat v_j .
+\end{equation}
+
+\subsection{Results}
+\begin{itemize}
+\item \textbf{Position effect:} $\hat\beta = 0.41$ on all data (0.396--0.420 across folds), so slot 1 receives about 2.6 times the exposure of slot 10. The extra slope on normal pages is $-0.23$: Expedia's ranking shows through and is discarded.
+\item \textbf{Accuracy, measured inside each search} (Table~\ref{tab:clickmetrics}): the score is only used to order hotels within a page, so we evaluate it within each search, out of fold, against the raw 0/1 clicks (soft labels are used only in training). On random-sort pages a clicked hotel is in our top five in 45\% of searches, against 30\% for a random order. A pooled AUC (0.730), which compares hotels from different searches, is not used: page shares are mechanically larger on short pages, so it partly rewards page length.
+\item \textbf{Drivers} (Table~\ref{tab:clickcoef}): holding the other features fixed, star rating, review score and location raise click propensity; being pricier than the rest of the page, pricier than the hotel's usual price, or far from the customer's usual spend lowers it, as does a missing location score. Promotion and brand add little once these are controlled for.
+\end{itemize}
+
+\begin{table}[h]
+\centering\small
+\caption{Click model: ranking quality inside each search (out of fold).}\label{tab:clickmetrics}
+\begin{tabular}{llccc}
+\toprule
+Pages & Ordering & Within-search AUC & NDCG & Clicked hotel in top 5\\
+\midrule
+Random sort & Our $\hat P(\text{click})$, position removed & 0.647 & 0.451 & 45.4\%\\
+ & Naive model (position ignored) & 0.652 & 0.453 & 45.7\%\\
+ & Random order & 0.494 & 0.361 & 30.0\%\\
+\midrule
+All & Our $\hat P(\text{click})$, position removed & 0.699 & 0.482 & 51.5\%\\
+ & Expedia's logged order & 0.717 & 0.501 & 56.0\%\\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\begin{minipage}{0.92\linewidth}\footnotesize
+The naive model and Expedia's order score slightly higher on \emph{logged} clicks because those clicks contain the position effect (Expedia's comparison is circular: clicks happened where Expedia placed the hotels). Removing position is meant to give the right revenue \emph{after re-ranking}; that is tested in Section~\ref{sec:p4}.
+\end{minipage}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Click model: largest coefficients (per one standard deviation; full-data fit).}\label{tab:clickcoef}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Feature & Coefficient & Odds multiplier \\
+\midrule
+Star rating & $+0.417$ & 1.52 \\
+Location score 2 missing & $-0.304$ & 0.74 \\
+Price rank on page & $-0.302$ & 0.74 \\
+$|$Price $-$ customer's past spend$|$ & $-0.264$ & 0.77 \\
+Review score & $+0.244$ & 1.28 \\
+Price vs hotel's historical price & $-0.197$ & 0.82 \\
+Location score 2 rank on page & $+0.166$ & 1.18 \\
+Log price minus page mean & $-0.146$ & 0.86 \\
+Location score 2 & $+0.132$ & 1.14 \\
+Promotion flag & $+0.034$ & 1.03 \\
+\midrule
+Position, $\log k$ ($=-\hat\beta$) & $-0.408$ & \\
+Extra slope on normal-sort pages & $-0.230$ & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Phase 3: Predict conversion (booking model)}\label{sec:p3}
+%=====================================================================
+\subsection{Data preparation and model}
+The model is trained on the \textbf{clicked} hotels of the training folds (about 9{,}000 rows); the target is \texttt{booking\_bool}. It uses the same 18 hotel features, plus the random-sort indicator as an intercept shift:
+\begin{equation}\label{eq:book}
+P(\text{book}_i\mid\text{click}_i) = \sigma\!\left(\gamma_0 + \gamma^\top x_i + \gamma_r\,\ind[\text{random sort}]\right),\qquad \sigma(z)=\frac{1}{1+e^{-z}} .
+\end{equation}
+The indicator absorbs the large regime difference of Table~\ref{tab:regime}, which is a customer difference, not a position effect. \textbf{At prediction time it is set to 0}, because the deployed ranking is a normal, non-random display.
+
+\subsection{Results}
+\begin{itemize}
+\item $\hat\gamma_r = -3.91$ ($p<0.001$): random-sort customers convert much less often.
+\item Within a regime, conversion rises with location score 2 and its rank on the page ($+0.74$, $+0.52$), review score ($+0.16$), chain brand ($+0.24$) and the number of competitors pricier than Expedia ($+0.18$), and falls when the price is above the hotel's usual price ($-0.27$). All $p<0.05$.
+\item \textbf{Accuracy and calibration (out of fold):} AUC 0.877 overall; 0.612 within normal-sort and 0.624 within random-sort searches. Mean predicted conversion equals observed conversion in both regimes (0.862 vs 0.862; 0.113 vs 0.113).
+\item \textbf{Assumption check:} adding position to this model gives a small coefficient ($-0.10$, $p=0.07$) and changes neither AUC nor revenue, so position is left out.
+\end{itemize}
+
+%=====================================================================
+\section{Phase 4: Scoring engine}\label{sec:p4}
+%=====================================================================
+\subsection{Formula}
+For every hotel $i$ in a customer's search,
+\begin{equation}\label{eq:score}
+\boxed{\;\text{Score}_i = \hat P(\text{click}_i)\times\hat P(\text{book}_i\mid\text{click}_i)\times R_i,\qquad R_i = 1.137\times\text{price}_i\times\text{nights}\times\text{rooms}\;}
+\end{equation}
+and the hotels of the search are listed in decreasing order of Score.
+
+\begin{proposition}
+If higher slots are seen at least as often as lower ones ($\theta_1\ge\theta_2\ge\cdots$), sorting by Score maximizes the expected gross booking revenue of the page.
+\end{proposition}
+\begin{proof}
+Expected revenue of an order $\pi$ is $\sum_i \theta_{\pi(i)}\,\text{Score}_i$ up to a constant of the page. By the rearrangement inequality, a sum of products of two sequences is largest when both are sorted the same way, i.e.\ when the largest Score gets the most-seen slot.
+\end{proof}
+\noindent The optimal order does not depend on the exact position curve, and nights, rooms and the 1.137 factor are common to the page, so they do not change the order; they matter only for reporting dollars.
+
+\paragraph{Example: ranked list for one customer.} Table~\ref{tab:example} shows the top of our ranking for search 21 (normal sort). The hotel we rank third sat in slot 11, and Expedia's slot-2 hotel drops to ninth because of its low click propensity.
+
+\begin{table}[h]
+\centering\small
+\caption{Our top 6 hotels for search 21.}\label{tab:example}
+\begin{tabular}{@{}rrrrrrrrr@{}}
+\toprule
+Rank & Hotel & Price/night & Stars & Review & $\hat P(\text{click})$ & $\hat P(\text{book}\mid\text{click})$ & $R$ (\$) & Expedia slot \\
+\midrule
+1 & 128170 & 64.96 & 3 & 4.5 & 0.102 & 0.912 & 295 & 1 \\
+2 & 82632 & 126.82 & 4 & 4.5 & 0.054 & 0.856 & 577 & 3 \\
+3 & 73519 & 54.13 & 3 & 4.0 & 0.098 & 0.883 & 246 & 11 \\
+4 & 61662 & 47.94 & 3 & 3.5 & 0.094 & 0.877 & 218 & 4 \\
+5 & 120188 & 71.14 & 3 & 4.0 & 0.060 & 0.862 & 324 & 6 \\
+6 & 73547 & 103.62 & 3 & none & 0.039 & 0.819 & 471 & 15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Validation method}
+We observe outcomes only under the order Expedia showed, so we estimate what a \emph{new} order would have earned. Each realized booking is re-weighted by how much more (or less) exposure its hotel would get at its new slot:
+\begin{equation}\label{eq:ips}
+\widehat{\text{Revenue}}(\text{new order}) = \sum_i \frac{\theta_{\text{new slot}(i)}}{\theta_{\text{logged slot}(i)}}\times\text{booked}_i\times\text{gross booking \$}_i,\qquad \theta_k = k^{-\hat\beta}.
+\end{equation}
+This is inverse-propensity scoring under the exposure assumption of Phase~2, with the fold's own $\hat\beta$. Because $\hat\beta\approx0.4$, the largest weight on a 38-hotel page is about 4.3, so no trimming is needed.
+\begin{itemize}
+\item \textbf{Main evidence: random-sort searches} (2{,}470 searches, 318 bookings). The logged slot is unrelated to the hotel, so the estimate needs the fewest assumptions.
+\item \textbf{Robustness: normal-sort searches} (5{,}585 searches, 5{,}271 bookings). Only here can we compare with \textbf{Expedia's actual order}, whose realized revenue we observe directly. Expedia's order may violate the exposure assumption, so this comparison is an upper bound.
+\item \textbf{Comparators:} random order, cheapest first, best location score (the strongest single attribute in Phase~1).
+\item \textbf{Uncertainty:} paired bootstrap over searches, 2{,}000 resamples, 95\% percentile intervals.
+\end{itemize}
+
+\subsection{Results}
+\begin{table}[h]
+\centering\small
+\caption{Estimated gross booking revenue per search (US\$, out of fold).}\label{tab:levels}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Ranking rule & Random-sort searches & Normal-sort searches \\
+\midrule
+Random order & 54.8 & 310.0 \\
+Cheapest first & 54.4 & 310.4 \\
+Best location score & 72.5 & 352.2 \\
+\textbf{Our score} & \textbf{75.1} & \textbf{378.6} \\
+Expedia, realized & -- & 358.1 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[h]
+\centering\small
+\caption{Uplift of our score: US\$ per search and \% of the comparator, with 95\% CIs.}\label{tab:uplift}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Traffic & Comparator & \$ / search [95\% CI] & \% uplift [95\% CI] \\
+\midrule
+Random sort (main) & Random order & $+20.3$ [$+11.8$, $+30.4$] & $+37.1\%$ [$+21.5$, $+55.4$] \\
+ & Cheapest first & $+20.7$ [$+12.0$, $+30.6$] & $+38.1\%$ [$+22.0$, $+56.3$] \\
+ & Best location score & $+2.7$ [$-2.9$, $+7.5$] & $+3.7\%$ [$-3.9$, $+10.4$] \\
+\midrule
+Normal sort & Random order & $+68.5$ [$+59.2$, $+79.6$] & $+22.1\%$ [$+19.1$, $+25.7$] \\
+ & Cheapest first & $+68.2$ [$+58.8$, $+79.4$] & $+22.0\%$ [$+18.9$, $+25.6$] \\
+ & Best location score & $+26.3$ [$+19.9$, $+33.9$] & $+7.5\%$ [$+5.7$, $+9.6$] \\
+ & Expedia, realized (upper bound) & $+20.5$ [$+12.7$, $+29.4$] & $+5.7\%$ [$+3.5$, $+8.2$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.92\textwidth]{final_uplift.png}
+\caption{Revenue uplift of our score with 95\% bootstrap intervals. Orange: random-sort traffic; blue: normal-sort traffic.}\label{fig:uplift}
+\end{figure}
+
+\begin{itemize}
+\item Our score clearly beats random order and cheapest-first on both kinds of traffic.
+\item Against the best location score it wins clearly on normal traffic (+7.5\%); on random traffic the gain is positive but not significant, so location alone already captures much of the value.
+\item Against Expedia's current order the estimate is positive (+5.7\%) but should be confirmed online.
+\end{itemize}
+
+\subsection{Sensitivity checks}
+\begin{table}[h]
+\centering\small
+\caption{Design choices: our score minus the variant, \% of the variant [95\% CI].}\label{tab:sens}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Variant & Random-sort searches & Normal-sort searches \\
+\midrule
+Rank by booking probability only, $P_c\,P_b$ (no revenue) & $+6.6\%$ [$-2.2$, $+17.6$] & $+1.1\%$ [$-0.6$, $+3.2$] \\
+Half revenue weight, $P_c\,P_b\,\sqrt{R}$ & $+3.9\%$ [$-0.8$, $+10.6$] & $-0.7\%$ [$-1.8$, $+0.8$] \\
+Click model that ignores position & $+2.0\%$ [$-0.1$, $+4.5$] & $0.0\%$ [$-0.6$, $+0.7$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+None of these differences is significant at the 5\% level (modelling position comes closest on random-sort traffic, +2.0\%, interval just touching zero). Revenue weighting can therefore be tuned (for example to favour conversion) at no measurable revenue cost; we keep the full weight because the brief's objective is revenue. Ignoring position in the click model barely changes the order once page-relative features are used; modelling position matters mainly for \emph{measuring} the effect of a new ranking (Equation~\ref{eq:ips}).
+
+%=====================================================================
+\section{Business impact, lessons learned and next steps}\label{sec:biz}
+%=====================================================================
+\subsection{Business impact}
+\begin{itemize}
+\item \textbf{A simple, explainable rule.} Score = (chance of a click) $\times$ (chance of booking after a click) $\times$ (booking value). Every term has a business meaning and can be monitored separately.
+\item \textbf{Revenue.} Relative to naive orders, revenue per search rises by roughly a quarter to a third; relative to Expedia's current order, by up to 5.7\% on our sample.
+\item \textbf{Value of slots.} With $\beta\approx0.4$, slot 1 gets about 2.6 times the exposure of slot 10. This gives a basis for valuing sponsored placements.
+\end{itemize}
+
+\subsection{Lessons learned}
+\begin{enumerate}
+\item \textbf{Position is a cause, not a signal.} It must be removed from the click model and estimated \emph{within} pages from random traffic; a curve fitted to raw CTR by slot overstated the effect by about half because it mixed in page length.
+\item \textbf{Judge a ranking by what it would earn, not by how well it reproduces the old order.} Accuracy metrics on the logged ranking favour Expedia's own order; a counterfactual revenue estimate is needed.
+\item \textbf{The two traffic types differ.} Random-sort customers convert at 11\% vs 86\%; ignoring this would distort the booking model.
+\item \textbf{Some intuitive refinements did not pay.} Revenue weighting and position modelling changed the ranking less than expected.
+\end{enumerate}
+
+\subsection{Limitations and next steps}
+The sample contains only searches with a click, so absolute rates are not population rates; the exposure assumption may fail on Expedia-ordered pages; on those pages the extra slope $b_2$ may also absorb part of the hotel-quality signal (Expedia puts better hotels higher), slightly understating features such as stars and location in $w$, which is why the revenue test relies on random-sort pages; and 318 random-sort bookings give wide intervals. We recommend an online \textbf{A/B test} that randomizes searches between the current order and our score, with gross booking revenue per search as the primary metric and conversion as a secondary metric, run over several weeks to cover weekday and seasonal patterns (as in the Bloomingdale's trial of Session~4).
+
+%=====================================================================
+\section*{Appendix: Deliverables and reproducibility}
+\addcontentsline{toc}{section}{Appendix: Deliverables and reproducibility}
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\textwidth}{@{}l X@{}}
+\toprule
+Deliverable (brief) & Content \\
+\midrule
+5-minute video pitch & problem, approach, business logic, final ranking algorithm, impact \\
+Slide deck & 1) executive summary; 2) modeling approach and lessons learned; 3) business impact and conclusions \\
+Technical appendix & \texttt{notebooks/QRPA\_Group\_Project\_Final.ipynb} (Phases 1--4, executed end to end, seed 42), reusable code in \texttt{functions/}, and the AI prompt log \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Use of generative AI.} Generative AI was used as a coding co-pilot. The team directed every modelling choice and verified each number against the data; the prompt log, including the corrections made, is submitted with the technical appendix.
+
+\end{document}
